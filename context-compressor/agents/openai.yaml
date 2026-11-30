@@ -1,0 +1,4 @@
+interface:
+  display_name: "Context Compressor"
+  short_description: "Create continuation-ready project handoffs"
+  default_prompt: "Use $context-compressor to create a continuation-ready handoff with current state, validation, blockers, and next steps."
