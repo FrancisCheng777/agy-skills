@@ -1,39 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform (macOS + Linux) runner for handing off .handoff/plan.md to
-# OpenAI Codex CLI (default) or Claude Code CLI (via Magpie/OpenOx), plus
-# zero-context independent code review (`review`).
-#
-# Model routing policy (version-agnostic):
-#   - Default scope is `personal` (safest default unless explicitly marked `jd`).
-#   - `personal`: highest-version personal subscription GPT model (`astra` tier).
-#   - `company`:  highest-version `jd` `sol`-tier model (never `jd` `astra`).
-#                 If no `jd` model exists on this machine, auto-falls back to
-#                 the personal subscription highest model.
-#   - `--executor claude`: runs `claude -p` using the highest OpenOx Claude Opus.
-#   - `review`: runs zero-context independent code review via `codex exec review`
-#               (default) or `--executor opus` (cross-family Opus diff review).
-#
-# Usage:
-#   run_codex.sh run [--scope personal|company] [--executor codex|claude] [--model <slug>] [--plan <path>]
-#   run_codex.sh resume [--executor codex|claude] [--model <slug>] "<follow-up instructions>"
-#   run_codex.sh review [--scope personal|company] [--executor codex|opus] [--model <slug>] [--base <branch>]
-#   run_codex.sh models
-#
-# Optional machine-local config (do NOT commit to public Git):
-#   $HOME/.gemini/config/agy-codex.env
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HANDOFF_DIR=".handoff"
-RAW_LOG="${HANDOFF_DIR}/codex-raw.log"
-REPORT_FILE="${HANDOFF_DIR}/codex-report.md"
-REVIEW_REPORT="${HANDOFF_DIR}/independent-review.md"
-REVIEW_RAW_LOG="${HANDOFF_DIR}/independent-review-raw.log"
-SESSION_FILE="${HANDOFF_DIR}/last_session_id"
-EXECUTOR_FILE="${HANDOFF_DIR}/last_executor"
+MODE="${1:-run}"
+shift || true
 
-# Load optional machine-local env file (never overwrite explicit env vars)
+die() { echo "ERROR: $1" >&2; exit "${2:-2}"; }
+
 LOCAL_ENV_FILE="${HOME}/.gemini/config/agy-codex.env"
 if [[ -f "${LOCAL_ENV_FILE}" ]]; then
   while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -42,492 +16,393 @@ if [[ -f "${LOCAL_ENV_FILE}" ]]; then
     key="${line%%=*}"
     key="${key#export }"
     key="${key// /}"
+    [[ "${key}" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]] || continue
     val="${line#*=}"
     val="${val#\"}"
     val="${val%\"}"
     val="${val#\'}"
     val="${val%\'}"
-    if [[ -z "${!key:-}" ]]; then
-      export "${key}=${val}"
-    fi
+    [[ -n "${!key:-}" ]] || export "${key}=${val}"
   done < "${LOCAL_ENV_FILE}"
 fi
 
-MODE="${1:-run}"
-shift || true
-
-# Version-agnostic model resolver reading local Magpie catalogs
-resolve_models_py() {
-  python3 - "$1" <<'PY'
-import json, os, re, sys
-from pathlib import Path
-
-action = sys.argv[1]
-codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
-catalog_files = [
-    codex_home / "magpie-desktop-models.json",
-    codex_home / "magpie-models.json",
-]
-
-slugs = []
-seen = set()
-for fp in catalog_files:
-    if not fp.is_file():
-        continue
-    try:
-        data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-        items = data.get("models", []) if isinstance(data, dict) else data
-        if isinstance(items, list):
-            for item in items:
-                s = item.get("slug") or item.get("id") if isinstance(item, dict) else str(item)
-                if s and s not in seen:
-                    seen.add(s)
-                    slugs.append(str(s))
-    except Exception:
-        pass
-
-claude_slugs = []
-claude_settings = Path.home() / ".claude" / "settings.json"
-if claude_settings.is_file():
-    try:
-        cdata = json.loads(claude_settings.read_text(encoding="utf-8", errors="replace"))
-        for opt in cdata.get("modelPicker", {}).get("options", []):
-            if isinstance(opt, dict) and isinstance(opt.get("model"), str):
-                claude_slugs.append(re.sub(r"\[[^\]]+\]$", "", opt["model"]).strip())
-    except Exception:
-        pass
-
-def version_key(slug: str) -> tuple:
-    nums = [int(n) for n in re.findall(r"\d+", slug)]
-    no_prefix_bonus = 1 if "/" not in slug else 0
-    return (tuple(nums), no_prefix_bonus, slug)
-
-def pick_highest(candidates: list[str]) -> str:
-    if not candidates:
-        return ""
-    return max(candidates, key=version_key)
-
-def find_personal_best() -> str:
-    env_p = os.environ.get("CODEX_PERSONAL_MODEL", "").strip()
-    if env_p:
-        return env_p
-    astra = [s for s in slugs if "astra" in s.lower() and "jd" not in s.lower()]
-    if astra:
-        return pick_highest(astra)
-    gpts = [s for s in slugs if "gpt" in s.lower() and "jd" not in s.lower() and "reserve" not in s.lower()]
-    if gpts:
-        return pick_highest(gpts)
-    return "gpt-6.2-astra"
-
-def find_company_jd_sol() -> str:
-    env_jd = os.environ.get("CODEX_JD_MODEL", "").strip()
-    if env_jd:
-        return env_jd
-    jd_sol = [
-        s for s in slugs
-        if "jd" in s.lower() and "sol" in s.lower() and "astra" not in s.lower()
-    ]
-    if jd_sol:
-        return pick_highest(jd_sol)
-    jd_non_astra = [
-        s for s in slugs
-        if "jd" in s.lower() and "astra" not in s.lower()
-    ]
-    if jd_non_astra:
-        return pick_highest(jd_non_astra)
-    return ""
-
-def find_claude_opus() -> str:
-    env_c = os.environ.get("OPUS_MODEL", "").strip()
-    if env_c:
-        return env_c
-    all_c = list(dict.fromkeys(claude_slugs + slugs))
-    openox_opus = [s for s in all_c if "openox" in s.lower() and "opus" in s.lower()]
-    if openox_opus:
-        return pick_highest(openox_opus)
-    any_opus = [s for s in all_c if "opus" in s.lower()]
-    if any_opus:
-        return pick_highest(any_opus)
-    return "openox/claude-opus-5-5"
-
-personal_model = find_personal_best()
-jd_model = find_company_jd_sol()
-claude_model = find_claude_opus()
-
-default_scope = os.environ.get("DEFAULT_SCOPE", "personal").strip().lower()
-if default_scope not in ("personal", "company"):
-    default_scope = "personal"
-
-if action == "info":
-    print(f"os:               {os.uname().sysname}")
-    print(f"default_scope:    {default_scope}")
-    print(f"personal_model:   {personal_model}")
-    print(f"company_jd_model: {jd_model or '(not found on this machine -> falls back to personal)'}")
-    print(f"claude_model:     {claude_model}")
-    print(f"jd_candidates:    {[s for s in slugs if 'jd' in s.lower()]}")
-    print(f"astra_candidates: {[s for s in slugs if 'astra' in s.lower()]}")
-elif action == "personal":
-    print(personal_model)
-elif action == "company":
-    print(jd_model)
-elif action == "claude":
-    print(claude_model)
-elif action == "default_scope":
-    print(default_scope)
-PY
-}
-
-if [[ "${MODE}" == "models" ]]; then
-  resolve_models_py info
-  exit 0
-fi
-
-# Ensure .handoff directory exists and is locally git-excluded (without dirtying .gitignore)
-mkdir -p "${HANDOFF_DIR}"
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  GIT_COMMON_DIR="$(git rev-parse --git-common-dir)"
-  EXCLUDE_FILE="${GIT_COMMON_DIR}/info/exclude"
-  mkdir -p "$(dirname "${EXCLUDE_FILE}")"
-  if [[ ! -f "${EXCLUDE_FILE}" ]] || ! grep -qxF ".handoff/" "${EXCLUDE_FILE}"; then
-    echo ".handoff/" >> "${EXCLUDE_FILE}"
-  fi
-fi
-
-# Parse optional flags
 SCOPE=""
 EXECUTOR=""
-MODEL_OVERRIDE="${CODEX_MODEL:-}"
+TARGET_MODEL="${CODEX_MODEL:-}"
 PLAN_PATH="${HANDOFF_DIR}/plan.md"
 BASE_BRANCH=""
+EFFORT=""
+BRIEF_PATH=""
+OUT_PATH=""
+ANALYZE_RESUME=0
 POSITIONAL=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --scope)
-      SCOPE="${2:-}"
-      shift 2
-      ;;
-    --executor)
-      EXECUTOR="${2:-}"
-      shift 2
-      ;;
-    --model|-m)
-      MODEL_OVERRIDE="${2:-}"
-      shift 2
-      ;;
-    --plan)
-      PLAN_PATH="${2:-}"
-      shift 2
-      ;;
-    --base)
-      BASE_BRANCH="${2:-}"
-      shift 2
-      ;;
-    *)
-      POSITIONAL+=("$1")
-      shift
-      ;;
+    --scope|--executor|--model|-m|--plan|--base|--effort|--brief|--out)
+      [[ -n "${2:-}" && "$2" != --* ]] || die "$1 requires a value."
+      case "$1" in
+        --scope) SCOPE="$2" ;;
+        --executor) EXECUTOR="$2" ;;
+        --model|-m) TARGET_MODEL="$2" ;;
+        --plan) PLAN_PATH="$2" ;;
+        --base) BASE_BRANCH="$2" ;;
+        --effort) EFFORT="$2" ;;
+        --brief) BRIEF_PATH="$2" ;;
+        --out) OUT_PATH="$2" ;;
+      esac
+      shift 2 ;;
+    --resume)
+      [[ "${MODE}" == analyze ]] || die "--resume is only valid with analyze."
+      ANALYZE_RESUME=1
+      shift ;;
+    --*) die "Unknown option '$1'." ;;
+    *) POSITIONAL+=("$1"); shift ;;
   esac
 done
 
-if [[ -z "${EXECUTOR}" ]]; then
-  if [[ "${MODE}" == "resume" && -s "${EXECUTOR_FILE}" ]]; then
+case "${MODE}" in
+  run|resume|review|analyze|models) ;;
+  *) die "Unknown mode '${MODE}'. Use run, resume, review, analyze, or models." ;;
+esac
+case "${EFFORT}" in
+  ""|low|medium|high|xhigh|max) ;;
+  *) die "Invalid --effort '${EFFORT}'. Use low|medium|high|xhigh|max." ;;
+esac
+
+resolve_model() {
+  python3 -IB - "${SCRIPT_DIR}" "$1" <<'PY'
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from opus_review import claude_settings, magpie_catalog, version_key
+
+catalog = list(dict.fromkeys(magpie_catalog()))
+_, discovered, opus = claude_settings(catalog)
+override = os.environ.get("OPUS_MODEL", "").strip()
+if override and "deepseek" not in override.lower():
+    discovered = override
+claude = discovered or "jd-opus/cl-op-5-5-a"
+excluded = ("deepseek", "claude", "opus", "sonnet", "haiku", "cl-op", "cl-sn", "cl-hk", "anthropic")
+codex = [slug for slug in catalog if not any(tag in slug.lower() for tag in excluded)]
+jd = [slug for slug in codex if "jd" in slug.lower()]
+astra = [slug for slug in codex if "astra" in slug.lower()]
+personal_astra = [slug for slug in astra if slug not in jd]
+personal_gpt = [slug for slug in codex if slug not in jd and "gpt" in slug.lower() and "reserve" not in slug.lower()]
+personal = os.environ.get("CODEX_PERSONAL_MODEL") or max(personal_astra or personal_gpt, key=version_key, default="gpt-6.2-astra")
+jd_allowed = [slug for slug in jd if slug not in astra and "-as-" not in slug.lower()]
+sol = [slug for slug in jd_allowed if "sol" in slug.lower()]
+company = os.environ.get("CODEX_JD_MODEL") or max(sol or jd_allowed, key=version_key, default="")
+scope = os.environ.get("DEFAULT_SCOPE", "").strip().lower()
+scope = "company" if scope == "company" else "personal"
+
+action = sys.argv[2]
+if action == "info":
+    print(f"os:               {os.uname().sysname}")
+    print(f"default_scope:    {scope}")
+    print(f"personal_model:   {personal}")
+    print(f"company_jd_model: {company or '(not found on this machine -> falls back to personal)'}")
+    print(f"claude_model:     {claude}")
+    print(f"claude_candidates: {opus}")
+    print(f"jd_candidates:    {jd}")
+    print(f"astra_candidates: {astra}")
+else:
+    print({"personal": personal, "company": company, "claude": claude,
+           "claude_discovered": discovered, "default_scope": scope}[action])
+PY
+}
+
+if [[ "${MODE}" == models ]]; then
+  resolve_model info
+  exit
+fi
+
+mkdir -p "${HANDOFF_DIR}"
+IN_GIT=0
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  IN_GIT=1
+  EXCLUDE_FILE="$(git rev-parse --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "${EXCLUDE_FILE}")"
+  grep -qxF ".handoff/" "${EXCLUDE_FILE}" 2>/dev/null || echo ".handoff/" >> "${EXCLUDE_FILE}"
+fi
+
+RAW_LOG="${HANDOFF_DIR}/codex-raw.log"
+REPORT_FILE="${HANDOFF_DIR}/codex-report.md"
+SESSION_FILE="${HANDOFF_DIR}/last_session_id"
+EXECUTOR_FILE="${HANDOFF_DIR}/last_executor"
+if [[ "${MODE}" == analyze ]]; then
+  RAW_LOG="${HANDOFF_DIR}/analyze-raw.log"
+  REPORT_FILE="${OUT_PATH:-${HANDOFF_DIR}/analyze-report.md}"
+  SESSION_FILE="${HANDOFF_DIR}/last_analyze_session_id"
+  EXECUTOR_FILE="${HANDOFF_DIR}/last_analyze_executor"
+fi
+
+CLAUDE_BIN="${CLAUDE_BIN:-$(command -v claude || true)}"
+SID=""
+if [[ "${MODE}" == resume || "${ANALYZE_RESUME}" == 1 ]]; then
+  [[ -s "${SESSION_FILE}" ]] || die "No saved session ID at ${SESSION_FILE}."
+  SID="$(cat "${SESSION_FILE}")"
+  if [[ -z "${EXECUTOR}" && -s "${EXECUTOR_FILE}" ]]; then
     EXECUTOR="$(cat "${EXECUTOR_FILE}")"
-  else
-    EXECUTOR="codex"
   fi
 fi
-
-if [[ -z "${SCOPE}" ]]; then
-  SCOPE="$(resolve_models_py default_scope)"
+if [[ -z "${EXECUTOR}" && "${MODE}" == analyze && -x "${CLAUDE_BIN}" ]]; then
+  [[ -z "$(resolve_model claude_discovered)" ]] || EXECUTOR=claude
 fi
-
-TARGET_MODEL="${MODEL_OVERRIDE}"
+EXECUTOR="${EXECUTOR:-codex}"
+case "${MODE}/${EXECUTOR}" in
+  analyze/opus) EXECUTOR=claude ;;
+  review/opus|*/claude|*/codex) ;;
+  *) die "Unknown executor '${EXECUTOR}' for ${MODE}." ;;
+esac
+SCOPE="${SCOPE:-$(resolve_model default_scope)}"
+case "${SCOPE}" in personal|company) ;; *) die "Unknown scope '${SCOPE}'." ;; esac
 FALLBACK_NOTE=""
 if [[ -z "${TARGET_MODEL}" ]]; then
-  if [[ "${EXECUTOR}" == "claude" || "${EXECUTOR}" == "opus" ]]; then
-    TARGET_MODEL="$(resolve_models_py claude)"
-  elif [[ "${SCOPE}" == "company" ]]; then
-    TARGET_MODEL="$(resolve_models_py company)"
+  if [[ "${EXECUTOR}" == codex ]]; then
+    TARGET_MODEL="$(resolve_model "${SCOPE}")"
     if [[ -z "${TARGET_MODEL}" ]]; then
-      TARGET_MODEL="$(resolve_models_py personal)"
+      TARGET_MODEL="$(resolve_model personal)"
       FALLBACK_NOTE=" (no JD model found on this machine; fell back to personal subscription)"
     fi
   else
-    TARGET_MODEL="$(resolve_models_py personal)"
+    TARGET_MODEL="$(resolve_model claude)"
   fi
 fi
 
-# --- Zero-context independent review mode (`review`) ---
-if [[ "${MODE}" == "review" ]]; then
-  if [[ "${EXECUTOR}" == "opus" || "${EXECUTOR}" == "claude" ]]; then
-    DIFF_FILE="${HANDOFF_DIR}/review-diff.patch"
-    if [[ -n "${BASE_BRANCH}" ]]; then
-      git diff "${BASE_BRANCH}" > "${DIFF_FILE}"
+if [[ "${EXECUTOR}" == codex ]]; then
+  CODEX_BIN="${CODEX_BIN:-$(command -v codex || true)}"
+  [[ -x "${CODEX_BIN}" ]] || die "'codex' CLI not found on PATH." 127
+  CODEX_FLAGS=(-m "${TARGET_MODEL}")
+  [[ -z "${EFFORT}" ]] || CODEX_FLAGS+=(-c "model_reasoning_effort=\"${EFFORT}\"")
+fi
+
+append_untracked() {
+  local file size reason rc total=0
+  while IFS= read -r -d '' file; do
+    reason=""
+    if [[ -L "${file}" || ! -f "${file}" || ! -r "${file}" ]]; then
+      reason="not a readable regular file"
     else
-      git diff HEAD > "${DIFF_FILE}"
+      size="$(wc -c < "${file}" || true)"
+      if [[ ! "${size}" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; then
+        reason="size unavailable"
+      elif (( size > 102400 )); then
+        reason="over 100 KiB"
+      elif ! cmp -s "./${file}" <(LC_ALL=C tr -d '\000' < "${file}"); then
+        reason="binary"
+      elif (( total + size > 200000 )); then
+        reason="200000-byte total cap"
+      else
+        rc=0
+        git diff --no-ext-diff --no-index -- /dev/null "./${file}" || rc=$?
+        (( rc <= 1 )) || return "${rc}"
+        total=$((total + size))
+      fi
     fi
+    [[ -z "${reason}" ]] || printf 'skipped_untracked: %s (%s)\n' "${file}" "${reason}" >&2
+  done
+}
+
+if [[ "${MODE}" == review ]]; then
+  REPORT_FILE="${HANDOFF_DIR}/independent-review.md"
+  RAW_LOG="${HANDOFF_DIR}/independent-review-raw.log"
+  if [[ "${EXECUTOR}" != codex ]]; then
+    DIFF_FILE="${HANDOFF_DIR}/review-diff.patch"
+    if [[ -z "${BASE_BRANCH}" ]] && ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+      BASE_BRANCH="$(git hash-object -t tree /dev/null)"
+    fi
+    git diff "${BASE_BRANCH:-HEAD}" -- > "${DIFF_FILE}"
+    git ls-files --others --exclude-standard -z | append_untracked >> "${DIFF_FILE}"
     if [[ ! -s "${DIFF_FILE}" ]]; then
       echo "No diff found to review."
       exit 0
     fi
-    python3 "${SCRIPT_DIR}/opus_review.py" \
-      --plan "${PLAN_PATH}" \
-      --diff "${DIFF_FILE}" \
-      --model "${TARGET_MODEL}" \
-      --out "${REVIEW_REPORT}"
+    CMD=(python3 "${SCRIPT_DIR}/opus_review.py" --plan "${PLAN_PATH}" --diff "${DIFF_FILE}"
+         --model "${TARGET_MODEL}" --max-tokens 16384 --out "${REPORT_FILE}")
+    [[ -z "${EFFORT}" ]] || CMD+=(--effort "${EFFORT/xhigh/high}")
+    "${CMD[@]}"
     echo "=== Independent Review Complete ==="
     echo "reviewed_by: opus / ${TARGET_MODEL}"
-    echo "report:      ${REVIEW_REPORT}"
+    echo "report:      ${REPORT_FILE}"
     exit 0
   fi
-
-  CODEX_BIN="${CODEX_BIN:-$(command -v codex || true)}"
-  if [[ -z "${CODEX_BIN}" || ! -x "${CODEX_BIN}" ]]; then
-    echo "ERROR: 'codex' CLI not found on PATH." >&2
-    exit 127
-  fi
-
-  rm -f "${REVIEW_REPORT}"
-  CMD=("${CODEX_BIN}" exec review)
+  CMD=("${CODEX_BIN}" exec review "${CODEX_FLAGS[@]}" --ephemeral --json -o "${REPORT_FILE}")
   if [[ -n "${BASE_BRANCH}" ]]; then
-    CMD+=("--base" "${BASE_BRANCH}")
+    CMD+=(--base "${BASE_BRANCH}")
   else
-    CMD+=("--uncommitted")
+    CMD+=(--uncommitted)
   fi
-  if [[ -n "${TARGET_MODEL}" ]]; then
-    CMD+=("-m" "${TARGET_MODEL}")
-  fi
-  CMD+=("--ephemeral" "--json" "-o" "${REVIEW_REPORT}")
-  if [[ ${#POSITIONAL[@]} -gt 0 ]]; then
-    CMD+=("${POSITIONAL[0]}")
-  fi
-
-  set +e
-  "${CMD[@]}" > "${REVIEW_RAW_LOG}" 2>&1
-  EXIT_CODE=$?
-  set -e
-
-  if [[ ! -s "${REVIEW_REPORT}" ]]; then
-    tail -n 80 "${REVIEW_RAW_LOG}" > "${REVIEW_REPORT}"
-  fi
+  [[ -z "${POSITIONAL[0]:-}" ]] || CMD+=("${POSITIONAL[0]}")
+  rm -f "${REPORT_FILE}"
+  EXIT_CODE=0
+  "${CMD[@]}" > "${RAW_LOG}" 2>&1 || EXIT_CODE=$?
+  [[ -s "${REPORT_FILE}" ]] || tail -n 80 "${RAW_LOG}" > "${REPORT_FILE}"
   echo "=== Independent Review Complete ==="
   echo "reviewed_by: codex-review / ${TARGET_MODEL}${FALLBACK_NOTE}"
   echo "exit_code:   ${EXIT_CODE}"
-  echo "report:      ${REVIEW_REPORT}"
-  echo "raw_log:     ${REVIEW_RAW_LOG}"
+  echo "report:      ${REPORT_FILE}"
+  echo "raw_log:     ${RAW_LOG}"
   exit "${EXIT_CODE}"
 fi
 
-extract_session_id() {
-  local log_file="$1"
-  grep -oiE '(session[_ ]id|thread[_ ]id)[": =]+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "${log_file}" \
-    | tail -n 1 \
-    | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || true
+extract_claude_result() {
+  python3 - "${RAW_LOG}" "${REPORT_FILE}" <<'PY'
+import json
+import sys
+from itertools import chain
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+# Headless Claude can prefix the result with stderr warnings.
+lines = (line[line.index("{"):] for line in reversed(text.splitlines()) if "{" in line)
+for candidate in chain((text,), lines):
+    try:
+        obj = json.loads(candidate)
+    except ValueError:
+        continue
+    if isinstance(obj, dict) and isinstance(obj.get("result"), str) and obj["result"].strip():
+        Path(sys.argv[2]).write_text(obj["result"].strip() + "\n", encoding="utf-8")
+        sid = obj.get("session_id")
+        if isinstance(sid, str):
+            print(sid.strip())
+        break
+PY
 }
 
-finalize_outputs() {
-  local exit_code="$1"
-  local sid
-  sid="$(extract_session_id "${RAW_LOG}")"
-  if [[ -n "${sid}" ]]; then
-    echo "${sid}" > "${SESSION_FILE}"
-  fi
-  echo "${EXECUTOR}" > "${EXECUTOR_FILE}"
-
-  if [[ ! -s "${REPORT_FILE}" ]]; then
-    {
-      echo "# Execution Summary (Fallback Tail)"
-      echo ""
-      echo "> Note: Structured report file was empty; showing the last 80 lines of \`${RAW_LOG}\`."
-      echo ""
-      echo '```text'
-      tail -n 80 "${RAW_LOG}"
-      echo '```'
-    } > "${REPORT_FILE}"
-  fi
-
-  echo "=== Handoff Execution Complete ==="
-  echo "executed_by: ${EXECUTOR} / ${TARGET_MODEL}${FALLBACK_NOTE}"
-  echo "scope:       ${SCOPE}"
-  echo "exit_code:   ${exit_code}"
-  echo "report:      ${REPORT_FILE}"
-  echo "raw_log:     ${RAW_LOG}"
-  if [[ -s "${SESSION_FILE}" ]]; then
-    local saved_sid
-    saved_sid="$(cat "${SESSION_FILE}")"
-    echo "session:     ${saved_sid}"
-    if [[ "${EXECUTOR}" == "claude" ]]; then
-      echo "takeover:    claude --resume ${saved_sid}"
-    else
-      echo "takeover:    codex resume ${saved_sid}"
+session_id() {
+  local parsed
+  if [[ "${EXECUTOR}" == claude ]]; then
+    parsed="$(extract_claude_result)" || return 1
+    if [[ -n "${parsed}" ]]; then
+      printf '%s\n' "${parsed}"
+      return
     fi
   fi
-  return "${exit_code}"
+  local uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+  grep -oiE "(session[_ ]id|thread[_ ]id)[\": =]+${uuid}" "${RAW_LOG}" |
+    tail -n 1 | grep -oiE "${uuid}" || true
 }
 
-# --- Claude Code CLI execution path (via Magpie/OpenOx) ---
-if [[ "${EXECUTOR}" == "claude" ]]; then
-  CLAUDE_BIN="${CLAUDE_BIN:-$(command -v claude || true)}"
-  if [[ -z "${CLAUDE_BIN}" || ! -x "${CLAUDE_BIN}" ]]; then
-    echo "ERROR: 'claude' CLI not found on PATH." >&2
-    exit 127
-  fi
-
-  rm -f "${REPORT_FILE}"
-  case "${MODE}" in
-    run)
-      if [[ ${#POSITIONAL[@]} -gt 0 ]]; then
-        PLAN_PATH="${POSITIONAL[0]}"
-      fi
-      if [[ ! -f "${PLAN_PATH}" ]]; then
-        echo "ERROR: Plan file not found: ${PLAN_PATH}" >&2
-        exit 2
-      fi
-      PROMPT="Read ${PLAN_PATH} carefully and implement it completely in this workspace. Respect all Non-Goals and Constraints. Run the acceptance/verification commands listed in the plan. End with a concise markdown summary of: (1) files modified/created, (2) verification command outcomes, and (3) any deviations or open risks."
-      CMD=("${CLAUDE_BIN}" -p --model "${TARGET_MODEL}" --permission-mode acceptEdits --output-format json "${PROMPT}")
-      ;;
-    resume)
-      FOLLOWUP="${POSITIONAL[0]:-}"
-      if [[ -z "${FOLLOWUP}" ]]; then
-        echo "ERROR: Usage: run_codex.sh resume --executor claude \"<follow-up instructions>\"" >&2
-        exit 2
-      fi
-      if [[ ! -s "${SESSION_FILE}" ]]; then
-        echo "ERROR: No saved session ID at ${SESSION_FILE}." >&2
-        exit 2
-      fi
-      SID="$(cat "${SESSION_FILE}")"
-      CMD=("${CLAUDE_BIN}" -p --resume "${SID}" --model "${TARGET_MODEL}" --permission-mode acceptEdits --output-format json "${FOLLOWUP} End with a concise markdown summary of changes and verification results.")
-      ;;
-    *)
-      echo "ERROR: Unknown mode '${MODE}'. Use 'run', 'resume', 'review', or 'models'." >&2
-      exit 2
-      ;;
-  esac
-
-  set +e
-  "${CMD[@]}" > "${RAW_LOG}" 2>&1
-  EXIT_CODE=$?
-  set -e
-
-  python3 - "${RAW_LOG}" "${REPORT_FILE}" <<'PY' || true
-import json, sys
-from pathlib import Path
-raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
-out = Path(sys.argv[2])
-try:
-    obj = json.loads(raw)
-    result = obj.get("result")
-    if isinstance(result, str) and result.strip():
-        out.write_text(result.strip() + "\n", encoding="utf-8")
-except Exception:
-    pass
-PY
-  finalize_outputs "${EXIT_CODE}"
-  exit $?
-fi
-
-# --- OpenAI Codex CLI execution path (default) ---
-CODEX_BIN="${CODEX_BIN:-$(command -v codex || true)}"
-if [[ -z "${CODEX_BIN}" || ! -x "${CODEX_BIN}" ]]; then
-  echo "ERROR: 'codex' CLI not found on PATH." >&2
-  echo "Fix: run 'npm install -g @openai/codex@latest' (or set CODEX_BIN=/path/to/codex)." >&2
-  exit 127
-fi
-
-SANDBOX="${CODEX_SANDBOX:-workspace-write}"
-EXTRA_FLAGS=()
-if [[ -n "${TARGET_MODEL}" ]]; then
-  EXTRA_FLAGS+=("-m" "${TARGET_MODEL}")
-fi
-if [[ -n "${CODEX_EXTRA_ARGS:-}" ]]; then
-  # shellcheck disable=SC2206
-  EXTRA_FLAGS+=(${CODEX_EXTRA_ARGS})
-fi
-
-SUPPORTS_OUTPUT_FLAG=0
-if "${CODEX_BIN}" exec --help 2>&1 | grep -qE -- '(-o|--output-last-message)'; then
-  SUPPORTS_OUTPUT_FLAG=1
-fi
-SUPPORTS_JSON_FLAG=0
-if "${CODEX_BIN}" exec --help 2>&1 | grep -qE -- '--json'; then
-  SUPPORTS_JSON_FLAG=1
-fi
-SUPPORTS_FULL_AUTO=0
-if "${CODEX_BIN}" exec --help 2>&1 | grep -qE -- '--full-auto'; then
-  SUPPORTS_FULL_AUTO=1
-fi
+analysis_status() {
+  git -c status.renames=false status --porcelain=v1 --untracked-files=all -- ':(exclude,top).handoff'
+}
 
 case "${MODE}" in
   run)
-    if [[ ${#POSITIONAL[@]} -gt 0 ]]; then
-      PLAN_PATH="${POSITIONAL[0]}"
-    fi
-    if [[ ! -f "${PLAN_PATH}" ]]; then
-      echo "ERROR: Plan file not found: ${PLAN_PATH}" >&2
-      exit 2
-    fi
-
-    PROMPT="Read ${PLAN_PATH} carefully and implement it completely in this workspace. Respect all Non-Goals and Constraints. Run the acceptance/verification commands listed in the plan. End with a concise markdown summary of: (1) files modified/created, (2) verification command outcomes, and (3) any deviations or open risks."
-
-    rm -f "${REPORT_FILE}"
-    CMD=("${CODEX_BIN}" exec -s "${SANDBOX}")
-    if [[ "${SUPPORTS_FULL_AUTO}" -eq 1 ]]; then
-      CMD+=("--full-auto")
-    fi
-    if [[ "${SUPPORTS_JSON_FLAG}" -eq 1 ]]; then
-      CMD+=("--json")
-    fi
-    if [[ "${SUPPORTS_OUTPUT_FLAG}" -eq 1 ]]; then
-      CMD+=("-o" "${REPORT_FILE}")
-    fi
-    if [[ ${#EXTRA_FLAGS[@]} -gt 0 ]]; then
-      CMD+=("${EXTRA_FLAGS[@]}")
-    fi
-    CMD+=("${PROMPT}")
-
-    set +e
-    "${CMD[@]}" > "${RAW_LOG}" 2>&1
-    EXIT_CODE=$?
-    set -e
-    finalize_outputs "${EXIT_CODE}"
+    PLAN_PATH="${POSITIONAL[0]:-${PLAN_PATH}}"
+    [[ -f "${PLAN_PATH}" ]] || die "Plan file not found: ${PLAN_PATH}"
+    mkdir -p "${HANDOFF_DIR}/history"
+    ARCHIVE="${HANDOFF_DIR}/history/plan-$(date +%Y%m%d-%H%M%S)"
+    [[ ! -e "${ARCHIVE}.md" ]] || ARCHIVE="${ARCHIVE}-$$"
+    cp "${PLAN_PATH}" "${ARCHIVE}.md"
+    echo "archived_plan: ${ARCHIVE}.md"
+    PROMPT="Read ${PLAN_PATH} and implement it in this workspace. Respect all Non-Goals and Constraints. Run the plan's acceptance commands. Summarize changed files, verification results, deviations, and open risks in Markdown."
     ;;
-
   resume)
-    FOLLOWUP="${POSITIONAL[0]:-}"
-    if [[ -z "${FOLLOWUP}" ]]; then
-      echo "ERROR: Usage: run_codex.sh resume [--model <slug>] \"<follow-up instructions>\"" >&2
-      exit 2
-    fi
-    if [[ ! -s "${SESSION_FILE}" ]]; then
-      echo "ERROR: No saved session ID at ${SESSION_FILE}. Run 'run_codex.sh run' first." >&2
-      exit 2
-    fi
-    SID="$(cat "${SESSION_FILE}")"
-
-    rm -f "${REPORT_FILE}"
-    CMD=("${CODEX_BIN}" exec resume)
-    if [[ "${SUPPORTS_JSON_FLAG}" -eq 1 ]]; then
-      CMD+=("--json")
-    fi
-    if [[ "${SUPPORTS_OUTPUT_FLAG}" -eq 1 ]]; then
-      CMD+=("-o" "${REPORT_FILE}")
-    fi
-    if [[ ${#EXTRA_FLAGS[@]} -gt 0 ]]; then
-      CMD+=("${EXTRA_FLAGS[@]}")
-    fi
-    CMD+=("${SID}" "${FOLLOWUP} End with a concise markdown summary of changes and verification results.")
-
-    set +e
-    "${CMD[@]}" > "${RAW_LOG}" 2>&1
-    EXIT_CODE=$?
-    set -e
-    finalize_outputs "${EXIT_CODE}"
+    [[ -n "${POSITIONAL[0]:-}" ]] || die "resume requires follow-up instructions."
+    PROMPT="${POSITIONAL[0]} End with a concise markdown summary of changes and verification results."
     ;;
+  analyze)
+    PROMPT="${POSITIONAL[*]-}"
+    if [[ "${ANALYZE_RESUME}" == 1 ]]; then
+      [[ -n "${PROMPT}" ]] || die "analyze --resume requires follow-up instructions."
+      PROMPT="Continue the same read-only analysis session. ${PROMPT}"
+    elif [[ -z "${PROMPT}" || -n "${BRIEF_PATH}" ]]; then
+      BRIEF_PATH="${BRIEF_PATH:-${HANDOFF_DIR}/analyze-brief.md}"
+      [[ -f "${BRIEF_PATH}" ]] || die "Analysis brief not found: ${BRIEF_PATH}"
+      PROMPT="Read and follow ${BRIEF_PATH}. ${PROMPT}"
+    fi
+    PROMPT="${PROMPT}
 
-  *)
-    echo "ERROR: Unknown mode '${MODE}'. Use 'run', 'resume', 'review', or 'models'." >&2
-    exit 2
+Keep all writes under .handoff/. Put diagnostic scripts in .handoff/diag_*.py.
+Run the real commands and inspect complete outputs. Explain any deliberate truncation.
+Return Markdown with these sections:
+1. Executive Verdict (PASS/FAIL)
+2. Verified Facts & Quantitative Tables (cite file, script, or command evidence)
+3. Hypotheses Falsified vs Confirmed
+4. Unverified Speculations
+5. Recommended Next Actions"
     ;;
 esac
+
+if [[ "${EXECUTOR}" == claude ]]; then
+  [[ -x "${CLAUDE_BIN}" ]] || die "'claude' CLI not found on PATH." 127
+  CMD=("${CLAUDE_BIN}" -p --model "${TARGET_MODEL}" --permission-mode "${CLAUDE_PERMISSION_MODE:-bypassPermissions}" --output-format json)
+  [[ -z "${EFFORT}" ]] || CMD+=(--effort "${EFFORT}")
+  [[ -z "${SID}" ]] || CMD+=(--resume "${SID}")
+else
+  EXEC_HELP="$("${CODEX_BIN}" exec --help 2>&1 || true)"
+  CMD=("${CODEX_BIN}" exec)
+  if [[ -n "${SID}" ]]; then
+    CMD+=(resume)
+  else
+    CMD+=(-s "${CODEX_SANDBOX:-workspace-write}")
+    [[ "${EXEC_HELP}" != *--full-auto* ]] || CMD+=(--full-auto)
+  fi
+  [[ "${EXEC_HELP}" != *--json* ]] || CMD+=(--json)
+  if [[ "${EXEC_HELP}" == *--output-last-message* || "${EXEC_HELP}" == *' -o'* ]]; then
+    CMD+=(-o "${REPORT_FILE}")
+  fi
+  CMD+=("${CODEX_FLAGS[@]}")
+  if [[ -n "${CODEX_EXTRA_ARGS:-}" ]]; then
+    read -r -a extra_args <<< "${CODEX_EXTRA_ARGS}"
+    CMD+=("${extra_args[@]}")
+  fi
+  [[ -z "${SID}" ]] || CMD+=("${SID}")
+fi
+CMD+=("${PROMPT}")
+
+if [[ "${MODE}" == analyze && "${IN_GIT}" == 1 ]]; then
+  BEFORE="$(analysis_status)"
+fi
+rm -f "${REPORT_FILE}"
+EXIT_CODE=0
+"${CMD[@]}" > "${RAW_LOG}" 2>&1 || EXIT_CODE=$?
+RESULT_SESSION="$(session_id)"
+SID="${RESULT_SESSION:-${SID}}"
+if [[ -n "${SID}" ]]; then
+  printf '%s\n' "${SID}" > "${SESSION_FILE}"
+else
+  rm -f "${SESSION_FILE}"
+fi
+echo "${EXECUTOR}" > "${EXECUTOR_FILE}"
+
+TITLE="Handoff Execution"
+LABEL="executed_by"
+TAIL_LINES=80
+if [[ "${MODE}" == analyze ]]; then
+  TITLE="Analysis"
+  LABEL="analyzed_by"
+  TAIL_LINES=100
+fi
+if [[ ! -s "${REPORT_FILE}" ]]; then
+  {
+    printf '# %s (Fallback Tail)\n\nLast %s lines of `%s`:\n\n```text\n' "${TITLE}" "${TAIL_LINES}" "${RAW_LOG}"
+    tail -n "${TAIL_LINES}" "${RAW_LOG}"
+    echo '```'
+  } > "${REPORT_FILE}"
+fi
+if [[ "${MODE}" == analyze && "${IN_GIT}" == 1 ]]; then
+  AFTER="$(analysis_status)"
+  if [[ "${BEFORE}" != "${AFTER}" ]]; then
+    echo "WARNING: analyze changed workspace status outside .handoff/ (read-only violation):" >&2
+    diff <(printf '%s\n' "${BEFORE}") <(printf '%s\n' "${AFTER}") >&2 || [[ $? == 1 ]]
+  fi
+fi
+echo "=== ${TITLE} Complete ==="
+echo "${LABEL}: ${EXECUTOR} / ${TARGET_MODEL}${FALLBACK_NOTE}"
+echo "scope:       ${SCOPE}"
+echo "exit_code:   ${EXIT_CODE}"
+echo "report:      ${REPORT_FILE}"
+echo "raw_log:     ${RAW_LOG}"
+if [[ -n "${SID}" ]]; then
+  echo "session:     ${SID}"
+  if [[ "${EXECUTOR}" == claude ]]; then
+    echo "takeover:    claude --resume ${SID}"
+  else
+    echo "takeover:    codex resume ${SID}"
+  fi
+fi
+exit "${EXIT_CODE}"

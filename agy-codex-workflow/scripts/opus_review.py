@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""Single-round red-team reviewer using Claude Opus via Magpie / OpenOx or Anthropic API.
-
-Supports two modes:
-  1. Plan Review (default): Reviews `.handoff/plan.md` before execution.
-  2. Independent Diff Review (`--diff <diff_file>`): Zero-context code review of
-     git diff against `.handoff/plan.md` after large implementations.
-
-Auto-discovery order (cross-platform macOS & Linux):
-  1. Explicit CLI flags (--model, --base-url) & environment variables:
-       ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN, OPUS_MODEL
-  2. Optional machine-local env file: $HOME/.gemini/config/agy-codex.env
-  3. Magpie settings in $HOME/.claude/settings.json & ~/.codex/magpie-models.json.
-"""
+"""Review a plan or Git diff in one round with Claude Opus."""
 
 from __future__ import annotations
 
@@ -67,57 +55,69 @@ def load_local_env(path: Path) -> dict[str, str]:
     return values
 
 
+def _clean_slug(value: object) -> str:
+    return re.sub(r"\[[^\]]+\]$", "", str(value)).strip()
+
+
+def _is_opus(slug: str) -> bool:
+    low = slug.lower()
+    return ("opus" in low or "cl-op" in low) and "deepseek" not in low
+
+
 def version_key(slug: str) -> tuple:
     nums = [int(n) for n in re.findall(r"\d+", slug)]
-    return (tuple(nums), slug)
+    low = slug.lower()
+    tier = 2 if "jd-opus" in low else (1 if "openox" in low else 0)
+    no_prefix_bonus = 1 if "/" not in slug else 0
+    return (tuple(nums), tier, no_prefix_bonus, slug)
 
 
-def load_magpie_claude_settings() -> tuple[str, str, str]:
-    """Return (base_url, auth_token, highest_opus_model) from local Magpie config."""
-    settings_path = Path.home() / ".claude" / "settings.json"
-    base_url = ""
-    token = ""
-    candidates: list[str] = []
+def read_catalog(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
-    if settings_path.is_file():
-        try:
-            data = json.loads(settings_path.read_text(encoding="utf-8", errors="replace"))
-            env_cfg = data.get("env", {}) if isinstance(data.get("env"), dict) else {}
-            base_url = str(env_cfg.get("ANTHROPIC_BASE_URL", "")).strip()
-            token = str(env_cfg.get("ANTHROPIC_AUTH_TOKEN") or env_cfg.get("ANTHROPIC_API_KEY") or "").strip()
-            picker = data.get("modelPicker", {})
-            options = picker.get("options", []) if isinstance(picker, dict) else []
-            for opt in options:
-                if isinstance(opt, dict) and isinstance(opt.get("model"), str):
-                    candidates.append(opt["model"])
-        except Exception:
-            pass
 
-    magpie_models = Path.home() / ".codex" / "magpie-models.json"
-    if magpie_models.is_file():
-        try:
-            mdata = json.loads(magpie_models.read_text(encoding="utf-8", errors="replace"))
-            mlist = mdata.get("models", []) if isinstance(mdata, dict) else mdata
-            if isinstance(mlist, list):
-                for m in mlist:
-                    if isinstance(m, dict):
-                        slug = m.get("slug") or m.get("id") or ""
-                        if slug:
-                            candidates.append(str(slug))
-        except Exception:
-            pass
+def model_slugs(items):
+    if not isinstance(items, list):
+        return
+    for item in items:
+        value = (item.get("slug") or item.get("id")) if isinstance(item, dict) else item
+        if isinstance(value, str) and value.strip():
+            yield _clean_slug(value)
 
-    cleaned = [re.sub(r"\[[^\]]+\]$", "", c).strip() for c in candidates if c]
-    openox_opus = [c for c in cleaned if "openox" in c.lower() and "opus" in c.lower()]
-    any_opus = [c for c in cleaned if "opus" in c.lower()]
 
-    opus_model = ""
-    if openox_opus:
-        opus_model = max(openox_opus, key=version_key)
-    elif any_opus:
-        opus_model = max(any_opus, key=version_key)
+def magpie_catalog():
+    home = Path.home()
+    codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    for name in ("magpie-desktop-models.json", "magpie-models.json"):
+        catalog = read_catalog(codex_home / name)
+        yield from model_slugs(catalog.get("models") if isinstance(catalog, dict) else catalog)
+    data = read_catalog(home / ".config" / "magpie" / "providers.json")
+    providers = data.get("providers") if isinstance(data, dict) else None
+    for provider in providers or ():
+        if isinstance(provider, dict):
+            prefix = (provider.get("id") or "").strip()
+            for slug in model_slugs(provider.get("models")):
+                yield f"{prefix}/{slug}" if prefix and not slug.startswith(prefix + "/") else slug
 
-    return base_url, token, opus_model
+
+def claude_settings(catalog):
+    data = read_catalog(Path.home() / ".claude" / "settings.json")
+    data = data if isinstance(data, dict) else {}
+    env = data.get("env") if isinstance(data.get("env"), dict) else {}
+    default = _clean_slug(env.get("ANTHROPIC_DEFAULT_OPUS_MODEL") or "")
+    picker = data.get("modelPicker")
+    options = picker.get("options") if isinstance(picker, dict) else []
+    slugs = [default, *catalog]
+    for option in options or ():
+        if isinstance(option, dict):
+            slugs.append(_clean_slug(option.get("model") or ""))
+    candidates = sorted({slug for slug in slugs if _is_opus(slug)})
+    preferred = [slug for slug in candidates if any(tag in slug.lower() for tag in ("jd-opus", "openox"))]
+    model = default if _is_opus(default) else max(preferred or candidates, key=version_key, default="")
+    return env, model, candidates
 
 
 def read_text_limited(path: Path, max_chars: int) -> str:
@@ -129,12 +129,12 @@ def read_text_limited(path: Path, max_chars: int) -> str:
 
 def main() -> int:
     local_env = load_local_env(Path.home() / ".gemini" / "config" / "agy-codex.env")
-    magpie_url, magpie_token, magpie_opus = load_magpie_claude_settings()
+    settings, magpie_opus, _ = claude_settings(magpie_catalog())
 
     default_url = (
         os.environ.get("ANTHROPIC_BASE_URL")
         or local_env.get("ANTHROPIC_BASE_URL")
-        or magpie_url
+        or settings.get("ANTHROPIC_BASE_URL")
         or "https://api.anthropic.com"
     ).strip()
     default_token = (
@@ -142,13 +142,15 @@ def main() -> int:
         or os.environ.get("ANTHROPIC_AUTH_TOKEN")
         or local_env.get("ANTHROPIC_API_KEY")
         or local_env.get("ANTHROPIC_AUTH_TOKEN")
-        or magpie_token
+        or settings.get("ANTHROPIC_AUTH_TOKEN")
+        or settings.get("ANTHROPIC_API_KEY")
+        or ""
     ).strip()
     default_model = (
         os.environ.get("OPUS_MODEL")
         or local_env.get("OPUS_MODEL")
         or magpie_opus
-        or "openox/claude-opus-5-5"
+        or "jd-opus/cl-op-5-5-a"
     ).strip()
 
     parser = argparse.ArgumentParser(description="Single-round Claude Opus plan or diff reviewer")
@@ -158,7 +160,8 @@ def main() -> int:
     parser.add_argument("--out", default=".handoff/opus-review.md", help="Output markdown path")
     parser.add_argument("--model", default=default_model, help="Claude model ID")
     parser.add_argument("--base-url", default=default_url, help="Anthropic-compatible base URL")
-    parser.add_argument("--max-tokens", type=int, default=2048, help="Max output tokens")
+    parser.add_argument("--max-tokens", type=int, default=16384, help="Max output tokens (includes adaptive thinking budget)")
+    parser.add_argument("--effort", default="high", choices=["low", "medium", "high", "max"], help="Adaptive thinking effort level")
     parser.add_argument("--show-config", action="store_true", help="Print resolved endpoint/model (no secrets) and exit")
     args = parser.parse_args()
 
@@ -210,6 +213,8 @@ def main() -> int:
         "max_tokens": args.max_tokens,
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_message}],
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": args.effort},
     }
 
     headers = {
@@ -219,20 +224,28 @@ def main() -> int:
         "anthropic-version": "2023-06-01",
     }
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
+    def post_messages(req_payload: dict) -> dict:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(req_payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        print(f"ERROR: API HTTP {e.code} from {url} (model={args.model}): {err_body}", file=sys.stderr)
-        return 1
+        for attempt in range(2):
+            try:
+                body = post_messages(payload)
+                break
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                if attempt == 0 and exc.code == 400 and re.search(r"thinking|output_config|adaptive", err_body, re.I):
+                    del payload["thinking"], payload["output_config"]
+                    continue
+                print(f"ERROR: API HTTP {exc.code} from {url} (model={args.model}): {err_body}", file=sys.stderr)
+                return 1
     except urllib.error.URLError as e:
         print(
             f"ERROR: Failed to reach {url}: {e}\n"
@@ -243,8 +256,11 @@ def main() -> int:
 
     blocks = body.get("content", [])
     review_text = "\n\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+    stop_reason = body.get("stop_reason", "")
+    if stop_reason == "max_tokens":
+        print(f"WARNING: Response hit max_tokens={args.max_tokens}; consider raising --max-tokens.", file=sys.stderr)
     if not review_text:
-        print(f"ERROR: Empty response from {url}. Raw keys: {list(body.keys())}", file=sys.stderr)
+        print(f"ERROR: Empty response from {url}. stop_reason={stop_reason} Raw keys: {list(body.keys())}", file=sys.stderr)
         return 1
 
     out_path = Path(args.out)
